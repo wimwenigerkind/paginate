@@ -48,7 +48,12 @@ func bind(db *gorm.DB, keys []sortKey, dest any, requireNotNull bool) ([]resolve
 	if db.Statement != nil && db.Statement.Table != "" {
 		fallback = db.Statement.Table
 	}
+	return bindSchema(s, keys, fallback, requireNotNull)
+}
 
+// bindSchema is bind once the schema is known. An empty fallback leaves
+// unqualified columns unqualified.
+func bindSchema(s *schema.Schema, keys []sortKey, fallback string, requireNotNull bool) ([]resolvedKey, error) {
 	out := make([]resolvedKey, len(keys))
 	for i, k := range keys {
 		f := model.Field(s, k.Name)
@@ -87,19 +92,25 @@ func applyOrder(db *gorm.DB, keys []resolvedKey, flip bool) *gorm.DB {
 }
 
 // seekPredicate builds the WHERE that skips everything up to and including the
-// cursor's row.
+// cursor's row, with identifiers quoted by the dialector.
+func seekPredicate(db *gorm.DB, keys []resolvedKey, values []any, flip bool) (string, []any) {
+	quoted := make([]string, len(keys))
+	for i, k := range keys {
+		quoted[i] = db.Statement.Quote(k.column())
+	}
+	return seekSQL(quoted, keys, values, flip, nil)
+}
+
+// seekSQL renders the seek predicate over the given column expressions. param
+// renders the placeholder and argument for one value; nil means "?" and the
+// value itself.
 //
 // When every key runs the same way the predicate is a row-value comparison,
 // which PostgreSQL can answer straight from a matching index. The OR-chain is
 // only correct-but-slow: measured on 200k rows it read 1012 buffers where the
 // row-value form read 4, because the planner applies it as a filter after the
 // scan rather than as an index condition.
-func seekPredicate(db *gorm.DB, keys []resolvedKey, values []any, flip bool) (string, []any) {
-	quoted := make([]string, len(keys))
-	for i, k := range keys {
-		quoted[i] = db.Statement.Quote(k.column())
-	}
-
+func seekSQL(columns []string, keys []resolvedKey, values []any, flip bool, param func(v any) (string, any)) (string, []any) {
 	op := func(i int) string {
 		if keys[i].desc != flip {
 			return "<"
@@ -107,28 +118,44 @@ func seekPredicate(db *gorm.DB, keys []resolvedKey, values []any, flip bool) (st
 		return ">"
 	}
 
+	var args []any
+	placeholder := func(v any) string {
+		if param == nil {
+			args = append(args, v)
+			return "?"
+		}
+		sql, arg := param(v)
+		args = append(args, arg)
+		return sql
+	}
+
 	if uniform(keys) {
-		placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(keys)), ", ")
-		return "(" + strings.Join(quoted, ", ") + ") " + op(0) + " (" + placeholders + ")", values
+		args = make([]any, 0, len(keys))
+		placeholders := make([]string, len(keys))
+		for i, v := range values {
+			placeholders[i] = placeholder(v)
+		}
+		return "(" + strings.Join(columns, ", ") + ") " + op(0) + " (" + strings.Join(placeholders, ", ") + ")", args
 	}
 
 	// Mixed directions: (a > x) OR (a = x AND b < y) OR ...
 	terms := make([]string, len(keys))
-	args := make([]any, 0, len(keys)*(len(keys)+1)/2)
+	args = make([]any, 0, len(keys)*(len(keys)+1)/2)
 	for i := range keys {
 		var b strings.Builder
 		b.WriteByte('(')
 		for j := 0; j < i; j++ {
-			b.WriteString(quoted[j])
-			b.WriteString(" = ? AND ")
-			args = append(args, values[j])
+			b.WriteString(columns[j])
+			b.WriteString(" = ")
+			b.WriteString(placeholder(values[j]))
+			b.WriteString(" AND ")
 		}
-		b.WriteString(quoted[i])
+		b.WriteString(columns[i])
 		b.WriteByte(' ')
 		b.WriteString(op(i))
-		b.WriteString(" ?")
+		b.WriteByte(' ')
+		b.WriteString(placeholder(values[i]))
 		b.WriteByte(')')
-		args = append(args, values[i])
 		terms[i] = b.String()
 	}
 	// The outer parentheses matter: without them this ORs with whatever the

@@ -6,6 +6,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `PlanKeyset[T]`, keyset pagination for a query the caller runs itself, on
+  any database. Its cursors and `Meta` are byte-identical to those of `Keyset`
+  for the same rows, so cursors from either path work in the other.
+
 ## [0.2.0] - 2026-10-27
 
 ### Changed

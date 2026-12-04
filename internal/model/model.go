@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"reflect"
+	"sync"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/schema"
@@ -19,6 +20,17 @@ func Parse(db *gorm.DB, dest any) (*schema.Schema, error) {
 		return nil, fmt.Errorf("parsing model schema: %w", err)
 	}
 	return stmt.Schema, nil
+}
+
+// ParseDefault returns the schema for dest as a handle from gorm.Open with no
+// NamingStrategy of its own would see it. Nothing is cached: there is no
+// connection to cache on, and parsing a struct is cheap next to a query.
+func ParseDefault(dest any) (*schema.Schema, error) {
+	s, err := schema.Parse(dest, &sync.Map{}, schema.NamingStrategy{IdentifierMaxLength: 64})
+	if err != nil {
+		return nil, fmt.Errorf("parsing model schema: %w", err)
+	}
+	return s, nil
 }
 
 // Field returns the field stored in the given database column, or nil.

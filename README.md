@@ -51,6 +51,25 @@ CREATE INDEX idx_posts_keyset ON posts (created_at DESC, id DESC);
 `paginate.Offset` serves page numbers and a total where an interface needs
 them. A runnable service is in [`example/`](example/).
 
+## Without GORM
+
+`PlanKeyset` resolves a request without a database, for a store GORM does not
+reach. Run the query yourself and hand the rows to `Page`: cursors and `meta`
+are byte-identical to what `Keyset` issues for the same rows, so a client may
+switch between the two mid-way.
+
+```go
+plan, err := paginate.PlanKeyset[Post](paginator, ginx.Bind(c))
+where, args := plan.Where(nil) // "" on the first page
+// SELECT ... WHERE <filters> AND <where> ORDER BY <plan.OrderBy()> LIMIT <plan.Fetch>
+page, err := plan.Page(rows)
+```
+
+`Where` takes a function to render a value's placeholder, for a driver that
+cannot bind it as a plain `?`. Columns are emitted as the allowlist declares
+them, unquoted. A cursor carries a time's zone offset, so scan times in
+the same location on both paths.
+
 ## Contract
 
 ```

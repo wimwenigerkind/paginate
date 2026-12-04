@@ -67,68 +67,100 @@ func Keyset[T any](db *gorm.DB, p *Paginator, req Request) (Page[T], error) {
 		return empty, err
 	}
 
-	limit, err := p.resolveLimit(req.Limit)
+	plan, err := planKeyset(p, req, func(keys []sortKey) ([]resolvedKey, error) {
+		var model T
+		return bind(db, keys, &model, true)
+	})
 	if err != nil {
 		return empty, err
 	}
-	keys, err := p.allow.resolve(req.Sort)
-	if err != nil {
-		return empty, err
-	}
-
-	var model T
-	bound, err := bind(db, keys, &model, true)
-	if err != nil {
-		return empty, err
-	}
-
-	dir := forward
-	var values []any
-	if req.Cursor != "" {
-		d, fields, err := decodeCursor(req.Cursor, keys)
-		if err != nil {
-			return empty, err
-		}
-		dir = d
-		values = make([]any, len(bound))
-		for i, k := range bound {
-			v, err := decodeValue(fields[keys[i].qualified()], k.field.FieldType)
-			if err != nil {
-				return empty, err
-			}
-			values[i] = v
-		}
-	}
-
-	// Paging backward runs the same query with every direction flipped, then
-	// reverses the rows back into display order.
-	flip := dir == backward
+	flip := plan.flip()
 
 	// Isolate our clauses from the caller's handle while keeping the
 	// conditions they already put on it.
 	tx := db.Session(&gorm.Session{})
-	if values != nil {
-		sql, args := seekPredicate(tx, bound, values, flip)
+	if plan.seek != nil {
+		sql, args := seekPredicate(tx, plan.bound, plan.seek, flip)
 		tx = tx.Where(sql, args...)
 	}
-	tx = applyOrder(tx, bound, flip)
+	tx = applyOrder(tx, plan.bound, flip)
 
-	// One row beyond the limit tells us whether another page exists, without a
-	// second query and without a count.
-	rows := make([]T, 0, limit+1)
-	if err := tx.Limit(limit + 1).Find(&rows).Error; err != nil {
+	rows := make([]T, 0, plan.limit+1)
+	if err := tx.Limit(plan.limit + 1).Find(&rows).Error; err != nil {
 		return empty, err
 	}
+	return pageOf(plan, rows)
+}
 
-	extra := len(rows) > limit
-	if extra {
-		rows = rows[:limit]
+// keysetPlan is a keyset request resolved against a row type, before any
+// query runs. Keyset and KeysetPlan both build on it, so that the two cannot
+// disagree about cursors or Meta.
+type keysetPlan struct {
+	keys  []sortKey
+	bound []resolvedKey
+	limit int
+	dir   direction
+	// seek holds the cursor row's values, parallel to bound. It is nil when
+	// the request carries no cursor.
+	seek []any
+}
+
+// planKeyset validates req and decodes its cursor. bindKeys locates the sort
+// keys on the row type, which is the one step that differs between a GORM
+// query and one the caller runs.
+func planKeyset(p *Paginator, req Request, bindKeys func([]sortKey) ([]resolvedKey, error)) (keysetPlan, error) {
+	limit, err := p.resolveLimit(req.Limit)
+	if err != nil {
+		return keysetPlan{}, err
 	}
-	if flip {
+	keys, err := p.allow.resolve(req.Sort)
+	if err != nil {
+		return keysetPlan{}, err
+	}
+	bound, err := bindKeys(keys)
+	if err != nil {
+		return keysetPlan{}, err
+	}
+
+	plan := keysetPlan{keys: keys, bound: bound, limit: limit, dir: forward}
+	if req.Cursor != "" {
+		d, fields, err := decodeCursor(req.Cursor, keys)
+		if err != nil {
+			return keysetPlan{}, err
+		}
+		plan.dir = d
+		plan.seek = make([]any, len(bound))
+		for i, k := range bound {
+			v, err := decodeValue(fields[keys[i].qualified()], k.field.FieldType)
+			if err != nil {
+				return keysetPlan{}, err
+			}
+			plan.seek[i] = v
+		}
+	}
+	return plan, nil
+}
+
+// flip reports whether the query runs with every direction reversed. Paging
+// backward runs the same query flipped, then reverses the rows back into
+// display order.
+func (p keysetPlan) flip() bool { return p.dir == backward }
+
+// pageOf builds the response from the rows the query returned, in the order
+// it returned them. It fetched one row beyond the limit, which tells us
+// whether another page exists without a second query and without a count.
+func pageOf[T any](plan keysetPlan, rows []T) (Page[T], error) {
+	var empty Page[T]
+
+	extra := len(rows) > plan.limit
+	if extra {
+		rows = rows[:plan.limit]
+	}
+	if plan.flip() {
 		reverse(rows)
 	}
 
-	page := Page[T]{Data: rows, Meta: Meta{Limit: limit}}
+	page := Page[T]{Data: rows, Meta: Meta{Limit: plan.limit}}
 	if page.Data == nil {
 		page.Data = []T{}
 	}
@@ -138,21 +170,22 @@ func Keyset[T any](db *gorm.DB, p *Paginator, req Request) (Page[T], error) {
 
 	// has_more and the cursors describe display order, not the direction this
 	// particular request happened to travel in.
-	hasMore, hasPrev := extra, req.Cursor != ""
-	if flip {
+	hasMore, hasPrev := extra, plan.seek != nil
+	if plan.flip() {
 		// We came from a cursor that sits after this page, so a page follows.
 		// The extra row is evidence of a page before this one instead.
 		hasMore, hasPrev = true, extra
 	}
 
+	var err error
 	page.Meta.HasMore = hasMore
 	if hasMore {
-		if page.Meta.NextCursor, err = cursorAt(keys, bound, forward, rows[len(rows)-1]); err != nil {
+		if page.Meta.NextCursor, err = cursorAt(plan.keys, plan.bound, forward, rows[len(rows)-1]); err != nil {
 			return empty, err
 		}
 	}
 	if hasPrev {
-		if page.Meta.PrevCursor, err = cursorAt(keys, bound, backward, rows[0]); err != nil {
+		if page.Meta.PrevCursor, err = cursorAt(plan.keys, plan.bound, backward, rows[0]); err != nil {
 			return empty, err
 		}
 	}
