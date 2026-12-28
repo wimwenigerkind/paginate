@@ -98,7 +98,11 @@ func seekPredicate(db *gorm.DB, keys []resolvedKey, values []any, flip bool) (st
 	for i, k := range keys {
 		quoted[i] = db.Statement.Quote(k.column())
 	}
-	return seekSQL(quoted, keys, values, flip, nil)
+	// GORM expands a bare slice or array that follows a parenthesis into one
+	// placeholder per element, which tears a value such as uuid.UUID apart.
+	return seekSQL(quoted, keys, values, flip, func(v any) (string, any) {
+		return "?", clause.Expr{SQL: "?", Vars: []any{v}}
+	})
 }
 
 // seekSQL renders the seek predicate over the given column expressions. param

@@ -12,6 +12,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   any database. Its cursors and `Meta` are byte-identical to those of `Keyset`
   for the same rows, so cursors from either path work in the other.
 
+### Fixed
+
+- `Keyset` failed from the second page on when the first sort column held a
+  slice or an array without `driver.Valuer`, such as the standard library's
+  `uuid.UUID`: GORM bound it as one placeholder per element.
+
 ## [0.2.0] - 2026-10-27
 
 ### Changed

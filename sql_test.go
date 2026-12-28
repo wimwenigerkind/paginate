@@ -355,3 +355,44 @@ func mustCursor(t *testing.T, p *Paginator, sort string, dir direction, createdA
 	}
 	return c
 }
+
+// arrayID is an array without driver.Valuer, like the standard library's
+// uuid.UUID, which needs a newer Go than this module.
+type arrayID [16]byte
+
+type arrayKeyed struct {
+	ID        arrayID
+	CreatedAt time.Time
+}
+
+// GORM expands a slice or an array right after a parenthesis into one
+// placeholder per element, as for "IN (?)". A sort value must stay one value.
+func TestSeekBindsAnArrayAsOneValue(t *testing.T) {
+	for _, tiebreak := range []string{"id", "created_at"} {
+		t.Run("tiebreak "+tiebreak, func(t *testing.T) {
+			p := testPaginator(t, AllowlistConfig{
+				Fields:   map[string][]Column{"id": {{Name: "id"}}},
+				Default:  "-id",
+				Tiebreak: Column{Name: tiebreak},
+			})
+			keys, err := p.allow.resolve("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := arrayID{1, 2, 3}
+			cursor, err := encodeCursor(keys, forward, map[string]any{"id": id, "created_at": time.Unix(0, 0).UTC()})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			db, got := dryRun(t)
+			if _, err := Keyset[arrayKeyed](db.Model(&arrayKeyed{}), p, Request{Cursor: cursor}); err != nil {
+				t.Fatal(err)
+			}
+			// One value per key, and the limit.
+			if len(got.vars) != len(keys)+1 || got.vars[0] != any(id) {
+				t.Errorf("vars = %v, want %v as one value\nsql: %s", got.vars, id, got.sql)
+			}
+		})
+	}
+}
